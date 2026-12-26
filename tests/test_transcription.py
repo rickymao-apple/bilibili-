@@ -130,7 +130,7 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(events[-1].stage,'done')
             self.assertEqual(events[-1].result.text,'你好 & 世界\n123')
             self.assertNotIn('完成',events[-1].result.text)
-            downloader.extract_info.assert_called_once_with(URL,download=False)
+            downloader.extract_info.assert_called_once_with(URL,download=False,process=False)
             downloader.download.assert_not_called()
             audio.assert_not_called()
             model.assert_not_called()

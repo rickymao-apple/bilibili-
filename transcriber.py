@@ -128,7 +128,7 @@ def normalize_video_url(value: str) -> str:
     match = re.fullmatch(r'/video/(BV[0-9A-Za-z]{10}|av[0-9]+)/?', parts.path)
     if not match:
         raise TranscriptionError('只支持普通 BV/av 视频；暂不支持直播、合集或番剧页面')
-    params = parse_qs(parts.query)
+    params = parse_qs(parts.query, keep_blank_values=True)
     page = params.get('p', ['1'])
     if len(page) != 1 or not re.fullmatch(r'[0-9]{1,3}', page[0]) or not 1 <= int(page[0]) <= 500:
         raise TranscriptionError('分 P 参数无效，请从对应分 P 页面复制链接')
@@ -144,7 +144,9 @@ def _clean_text(text: str) -> str:
 def _segment(start, end, text) -> Segment | None:
     try:
         start, end = float(start), float(end)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not isinstance(text, str):
         return None
     text = _clean_text(text)
     if not text or not math.isfinite(start) or not math.isfinite(end) or start < 0 or end <= start:
@@ -163,13 +165,29 @@ def parse_subtitle(content: str, extension: str) -> tuple[Segment, ...]:
     extension = extension.lower().lstrip('.')
     if extension in {'json', 'json3'}:
         data = json.loads(content)
-        if 'body' in data:
-            items = ((s.get('from'), s.get('to'), s.get('content', '')) for s in data['body'])
-        else:
-            items = ((s.get('tStartMs', 0) / 1000,
-                      (s.get('tStartMs', 0) + s.get('dDurationMs', 0)) / 1000,
-                      ''.join(x.get('utf8', '') for x in s.get('segs', []))) for s in data.get('events', []))
-        result = [_segment(*item) for item in items]
+        if not isinstance(data, dict):
+            return ()
+        native = 'body' in data
+        entries = data.get('body' if native else 'events')
+        if not isinstance(entries, list):
+            return ()
+        for cue in entries:
+            if not isinstance(cue, dict):
+                continue
+            if native:
+                result.append(_segment(cue.get('from'), cue.get('to'), cue.get('content')))
+                continue
+            words = cue.get('segs')
+            if not isinstance(words, list):
+                continue
+            try:
+                start = float(cue.get('tStartMs', 0))
+                end = start + float(cue.get('dDurationMs', 0))
+            except (ValueError, TypeError, OverflowError):
+                continue
+            text = ''.join(w['utf8'] for w in words
+                           if isinstance(w, dict) and isinstance(w.get('utf8'), str))
+            result.append(_segment(start / 1000, end / 1000, text))
     elif extension in {'srt', 'vtt'}:
         normalized = content.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
         stamp = r'((?:\d+:)?\d{2}:\d{2}[.,]\d{3})'
@@ -192,14 +210,21 @@ def _subtitle_candidates(info):
     formats = {'srt': 0, 'vtt': 1, 'json': 2, 'json3': 3}
     candidates = []
     for kind in ('subtitles', 'automatic_captions'):
-        for language, tracks in (info.get(kind) or {}).items():
+        languages = info.get(kind)
+        if not isinstance(languages, dict):
+            continue
+        for language, tracks in languages.items():
+            if not isinstance(language, str) or not isinstance(tracks, (list, tuple)):
+                continue
             lang = language.lower()
             if lang == 'danmaku':
                 continue
             group = 0 if 'zh' in lang or lang.startswith('cmn') else 1 if lang.startswith('en') else 2
             automatic = kind == 'automatic_captions' or lang.startswith('ai-')
             for track in tracks:
-                ext = track.get('ext', '').lower()
+                if not isinstance(track, dict) or not isinstance(track.get('ext'), str):
+                    continue
+                ext = track['ext'].lower()
                 if ext in formats:
                     candidates.append(((group, automatic, formats[ext]), language, automatic, track))
     return sorted(candidates, key=lambda c: c[0])
@@ -211,6 +236,8 @@ def _extract_subtitle(info) -> tuple[tuple[Segment, ...], str] | None:
             content = track.get('data')
             if content is None:
                 url = track.get('url', '')
+                if not isinstance(url, str):
+                    continue
                 if url.startswith('//'):
                     url = 'https:' + url
                 _, payload = _request_checked(url, subtitle=True)
@@ -241,7 +268,7 @@ class _QuietLogger:
 
 def _ydl_options():
     return dict(quiet=True, no_warnings=True, logger=_QuietLogger(), noplaylist=True,
-                socket_timeout=20, retries=2, fragment_retries=2, format='bestaudio',
+                socket_timeout=20, retries=2, fragment_retries=2,
                 writesubtitles=True, writeautomaticsub=True, skip_download=True,
                 cachedir=False, restrictfilenames=True)
 
@@ -252,7 +279,10 @@ def _download_audio(info: dict, folder: Path) -> Path:
         total = progress.get('total_bytes') or progress.get('total_bytes_estimate') or 0
         if max(size, total) > MAX_AUDIO_BYTES:
             raise TranscriptionError('音频超过 300 MB 限制，请选择较短的分 P')
-    options = _ydl_options() | dict(skip_download=False, writesubtitles=False, writeautomaticsub=False,
+    if 'formats' in info and not any(f.get('vcodec') == 'none' and f.get('acodec') != 'none'
+                                     for f in info['formats'] or [] if isinstance(f, dict)):
+        raise TranscriptionError('没有可用的独立音轨，无法仅下载音频。请尝试其他视频或分 P')
+    options = _ydl_options() | dict(format='bestaudio', skip_download=False, writesubtitles=False, writeautomaticsub=False,
         outtmpl=str(folder / 'audio.%(ext)s'), max_filesize=MAX_AUDIO_BYTES, progress_hooks=[bounded_download])
     with yt_dlp.YoutubeDL(options) as ydl:
         # Reuse extracted metadata instead of fetching the same video info again.
@@ -300,18 +330,36 @@ def _get_model():
 def _asr_transcribe(audio: Path) -> tuple[str, tuple[Segment, ...]]:
     with _model_lock:
         result = _get_model().generate(input=str(audio), batch_size_s=60, merge_vad=True, merge_length_s=15)
-    texts = [str(part.get('text', '')).strip() for part in (result or [])]
-    text = '\n\n'.join(t for t in texts if t)
+    parts = [p for p in result or [] if isinstance(p, dict) and
+             isinstance(p.get('text'), str) and p['text'].strip()]
+    text = '\n\n'.join(p['text'].strip() for p in parts)
     if not text:
         raise TranscriptionError('没有识别出有效语音，请检查视频音轨或改用字幕模式')
-    sentences = [s for part in result for s in (part.get('sentence_info') or [])]
-    try:
-        segments = [_segment(float(s.get('start', -1)) / 1000, float(s.get('end', -1)) / 1000, s.get('text', '')) for s in sentences]
-    except (ValueError, TypeError):
-        segments = [None]
-    # Never invent timestamps or export a partial timed transcript.
-    timed = tuple(s for s in segments if s is not None) if all(s is not None for s in segments) else ()
-    return text, timed
+
+    def spoken(value):
+        return re.sub(r'[\W_]+', '', value).casefold()
+
+    # Preserve the complete transcript when timing is missing or starts over in a later chunk.
+    segments = []
+    for part in parts:
+        sentences = part.get('sentence_info')
+        if not isinstance(sentences, list) or not sentences:
+            return text, ()
+        first = len(segments)
+        for sentence in sentences:
+            if not isinstance(sentence, dict):
+                return text, ()
+            try:
+                cue = _segment(float(sentence['start']) / 1000, float(sentence['end']) / 1000,
+                               sentence.get('text'))
+            except (ValueError, TypeError, KeyError, OverflowError):
+                return text, ()
+            if cue is None or (segments and cue.start < segments[-1].end):
+                return text, ()
+            segments.append(cue)
+        if spoken(''.join(s.text for s in segments[first:])) != spoken(part['text']):
+            return text, ()
+    return text, tuple(segments)
 
 
 def _download_error_message(exc: Exception) -> str:
@@ -330,7 +378,8 @@ def transcribe_video(value: str, allow_asr: bool = True) -> Iterator[Progress]:
         url = normalize_video_url(value)
         yield Progress('metadata', '正在读取视频信息与可用字幕…')
         with yt_dlp.YoutubeDL(_ydl_options()) as ydl:
-            info = ydl.extract_info(url, download=False)
+            # Leave format selection to _download_audio. A muxed video may still have captions.
+            info = ydl.extract_info(url, download=False, process=False)
         if not info or info.get('_type') in {'playlist', 'multi_video'}:
             raise TranscriptionError('请选择一个普通视频或明确的分 P，不支持整套合集批量下载')
         title = ' '.join(str(info.get('title') or 'B站视频').split())[:200]
